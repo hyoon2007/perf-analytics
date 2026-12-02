@@ -1248,8 +1248,14 @@ def select_verdict(severity, decomp_primary, localization, behavior,
            "change is not explained by traffic composition.")
     else:
         code="traffic_mix_shift_broad"
-        s=("The change is spread thinly across segments, with no single composition "
-           "or per-section effect dominating.")
+        # v6.9.30 (#5): this branch is chosen because the change is diffuse at the
+        # PAGE-TYPE dimension (no single section or composition effect localises it).
+        # The old wording "spread thinly across segments" over-generalised to ALL
+        # segment dimensions, so it collided with a body line that names a concentrated
+        # device/country segment (segment_self_regressions). Scope the claim to what
+        # this branch actually measured — page types — so the two no longer contradict.
+        s=("The change is spread thinly across many page types, with no single page type "
+           "or composition effect dominating.")
 
     if low_cov:
         # v6.9.11: number-free (the coverage fact carries the exact ms split). A
@@ -1352,6 +1358,13 @@ def render_fallback_report(f):
     h,v=f["headline"], f["verdict"]
     lines=["## Executive Summary", h["transition_sentence"], v["sentence"], ""]
     lines.append("## What Changed")
+    # v6.9.26 (#1): mirror build_section_facts — under a no_action verdict the sitewide
+    # change was below the actionable threshold, so frame the movers below as monitoring
+    # items, not a confirmed regression.
+    if (f.get("verdict") or {}).get("code") == "no_action":
+        lines.append("The sitewide change did not reach the actionable threshold for this metric, so "
+                     "the verdict is no action; the items below are the largest movers in the window, "
+                     "shown for monitoring rather than as a confirmed regression.")
     focus_list=f["segments"].get("focus_list") or []
     if focus_list:
         for r in focus_list:
@@ -1386,15 +1399,23 @@ def render_fallback_report(f):
         lines.append(f"- {_dev}")
     b=f.get("behavior", {})
     if b.get("new_visitor_influx"):
-        # v6.9.14: collapse an equal-endpoint move to a single value (e.g. a
-        # section with no cache data reads "0% to 0%") rather than a no-op range.
-        _ls_n,_ls_a=fmt_pct(b['normal']['landing_share_pct']),fmt_pct(b['anomaly']['landing_share_pct'])
-        _cr_n,_cr_a=fmt_pct(b['normal']['client_cacherate_median']),fmt_pct(b['anomaly']['client_cacherate_median'])
-        _share=(f"session-entry share steady at {_ls_n}" if _ls_n==_ls_a
-                else f"session-entry share {_ls_n} to {_ls_a}")
-        _cache=(f"browser cache hit rate median steady at {_cr_n}" if _cr_n==_cr_a
-                else f"browser cache hit rate median {_cr_n} to {_cr_a}")
-        lines.append(f"- Audience indicator (new visitors, not a cause): {_share}, {_cache}")
+        # v6.9.28 (#3): show only the sub-indicators that point TOWARD first-time
+        # visitors (session-entry rising, cache rate falling). The flag can fire on
+        # 2 of 3 signals while the cache ROSE, so listing a rising cache under a
+        # "new visitors" label contradicts the label. Keep it direction-honest.
+        _bn, _ba = b.get("normal") or {}, b.get("anomaly") or {}
+        _bits = []
+        _lsn, _lsa = _bn.get("landing_share_pct"), _ba.get("landing_share_pct")
+        if _lsn is not None and _lsa is not None and _lsa - _lsn > 0:
+            _bits.append(f"session-entry share rose {fmt_pct(_lsn)} to {fmt_pct(_lsa)}")
+        _crn, _cra = _bn.get("client_cacherate_median"), _ba.get("client_cacherate_median")
+        if _crn is not None and _cra is not None and _cra < _crn:
+            _bits.append(f"browser cache hit rate median fell {fmt_pct(_crn)} to {fmt_pct(_cra)}")
+        if _bits:
+            lines.append("- Audience indicator (more first-time visitors, not a cause): " + ", ".join(_bits))
+        else:
+            lines.append("- Audience indicator (more first-time visitors, not a cause): referred-traffic "
+                         "share fell in the anomaly window.")
     cov=f.get("coverage")
     if cov and not cov.get("sufficient"):
         lines.append(f"- Coverage note: at the page-type level the sections above localise "
@@ -1440,7 +1461,12 @@ def render_fallback_report(f):
         # when genuine per-page regressions are named.
         _genuine_focus = any(r.get("genuine_regression")
                              for r in (f.get("segments", {}).get("focus_list") or []))
-        if _deliv.get("verdict") == "degraded" and bool(f.get("delivery_relevant", True)):
+        # v6.9.26 (#1): under a no_action verdict the fallback must not assert a delivery
+        # regression; state the no-confirmation fact, which belongs in What Did Not Change.
+        if (f.get("verdict") or {}).get("code") == "no_action":
+            lines.append("- The sitewide change stayed below the actionable threshold, so no layer was "
+                         "confirmed as a regression in this window.")
+        elif _deliv.get("verdict") == "degraded" and bool(f.get("delivery_relevant", True)):
             if _genuine_focus:
                 lines.append("- No specific area was spared: the delivery layer (CDN/origin) slowed "
                              "broadly, and the named page types slowed further on their own on top of that.")
@@ -2299,17 +2325,31 @@ def build_narrative_facts(findings):
     # Generic: the value comes from the data, never hard-coded. Before->after
     # only (no raw delta) so p75/share numbers bind cleanly to their own metrics.
     _ssr = (findings.get("segment_self_regressions") or [])
+    # v6.9.26 (#1): when the sitewide verdict is no_action the change was below the
+    # actionable threshold, so these segment movers are reported for MONITORING, not
+    # as a confirmed regression. Reframe the wording (numbers unchanged) so the body
+    # no longer asserts "the regression is concentrated ..." under a no-action headline.
+    _na = ((findings.get("verdict") or {}).get("code") == "no_action")
     if _ssr:
         _t = _ssr[0]
         _dw = {"country": "region", "isp": "network (ISP)",
                "deviceType": "device type"}.get(_t["dim"], _t["dim"])
         _lab = humanize_region(_t["segment"]) if _t["dim"] == "country" else _t["segment"]
+        _lead = ("The largest single-segment movement was in the"
+                 if _na else "The regression is concentrated in the")
         if _t.get("traffic_grew"):
-            facts["segment_concentration"] = (
-                f"The regression is concentrated in the {_lab} {_dw}: its p75 rose from "
-                f"{fmt_ms(_t['p75_normal'])} to {fmt_ms(_t['p75_anomaly'])} and its traffic share also "
-                f"grew from {fmt_pct(_t['share_normal_pct'])} to {fmt_pct(_t['share_anomaly_pct'])}, so "
-                f"part of the sitewide rise is this segment growing and part is it slowing on its own.")
+            if _na:
+                facts["segment_concentration"] = (
+                    f"{_lead} {_lab} {_dw}: its p75 rose from "
+                    f"{fmt_ms(_t['p75_normal'])} to {fmt_ms(_t['p75_anomaly'])} and its traffic share "
+                    f"grew from {fmt_pct(_t['share_normal_pct'])} to {fmt_pct(_t['share_anomaly_pct'])} — "
+                    f"shown for monitoring, as the sitewide change stayed below the actionable threshold.")
+            else:
+                facts["segment_concentration"] = (
+                    f"{_lead} {_lab} {_dw}: its p75 rose from "
+                    f"{fmt_ms(_t['p75_normal'])} to {fmt_ms(_t['p75_anomaly'])} and its traffic share also "
+                    f"grew from {fmt_pct(_t['share_normal_pct'])} to {fmt_pct(_t['share_anomaly_pct'])}, so "
+                    f"part of the sitewide rise is this segment growing and part is it slowing on its own.")
         else:
             # v6.9.25: when the share did not move at the reported precision both
             # endpoints format to the same value, and "from X to X" is a degenerate
@@ -2325,10 +2365,16 @@ def build_narrative_facts(findings):
             else:
                 _tr = "fell" if _t["share_delta_pp"] < 0 else "rose"
                 _share_clause = f"while its traffic share {_tr} from {_sn} to {_sa}"
-            facts["segment_concentration"] = (
-                f"The regression is concentrated in the {_lab} {_dw}: its p75 rose from "
-                f"{fmt_ms(_t['p75_normal'])} to {fmt_ms(_t['p75_anomaly'])} {_share_clause} — a genuine "
-                f"self-slowdown in this segment, not a traffic-mix effect.")
+            if _na:
+                facts["segment_concentration"] = (
+                    f"{_lead} {_lab} {_dw}: its p75 rose from "
+                    f"{fmt_ms(_t['p75_normal'])} to {fmt_ms(_t['p75_anomaly'])} {_share_clause} — shown for "
+                    f"monitoring, as the sitewide change stayed below the actionable threshold.")
+            else:
+                facts["segment_concentration"] = (
+                    f"{_lead} {_lab} {_dw}: its p75 rose from "
+                    f"{fmt_ms(_t['p75_normal'])} to {fmt_ms(_t['p75_anomaly'])} {_share_clause} — a genuine "
+                    f"self-slowdown in this segment, not a traffic-mix effect.")
 
     # v6.9.17 (Gap 2): which LAYER the paint-metric rise lives in. Reads the single
     # `cause` so the story can't send the reader to the wrong layer. No 'p75'/'share'
@@ -2353,19 +2399,23 @@ def build_narrative_facts(findings):
         # primary-clause phrase per layer (only findings-sourced ms values)
         def _phrase(layer):
             if layer == "delivery":
-                return (f"first-byte time (delivery — CDN + origin) from "
+                # v6.9.31 (#6): unify the waiting-layer label as "waiting" (CDN + origin
+                # response), keeping "Backend(TTFB)" for the full backend window. The old
+                # text called this layer "first-byte", which collided with Backend(TTFB)
+                # (also measured to the first byte) and read as a self-contradiction.
+                return (f"waiting time (delivery — CDN + origin) from "
                         f"{fmt_ms(_wv['normal'])} to {fmt_ms(_wv['anomaly'])}")
             if layer == "frontend":
                 return (f"front-end rendering from {fmt_ms(_fe['normal'])} to {fmt_ms(_fe['anomaly'])}")
-            # nav_overhead: the pre-request gap = Backend(TTFB) minus first-byte
+            # nav_overhead: the pre-request gap = Backend(TTFB) minus waiting
             return (f"pre-request overhead (redirects, DNS/TLS/connection, service worker, "
                     f"client-hints restart, or unattributed nav overhead) — Backend(TTFB) went "
-                    f"{fmt_ms(_bv['normal'])} to {fmt_ms(_bv['anomaly'])} while first-byte held near "
+                    f"{fmt_ms(_bv['normal'])} to {fmt_ms(_bv['anomaly'])} while waiting (CDN + origin) held near "
                     f"{fmt_ms(_wv['normal'])} to {fmt_ms(_wv['anomaly'])}")
         # secondary-clause phrase (shorter; "also rose")
         def _sec(layer):
             if layer == "delivery":
-                return (f"first-byte time (delivery) also rose "
+                return (f"waiting time (delivery) also rose "
                         f"({fmt_ms(_wv['normal'])} to {fmt_ms(_wv['anomaly'])})")
             if layer == "frontend":
                 return (f"front-end rendering also rose "
@@ -2418,29 +2468,36 @@ def build_narrative_facts(findings):
     if d.get("total_delta_ms") is not None:
         _tot, _stat = d["total_delta_ms"], d.get("stat", "p75")
         _mix, _win = d.get("mix_effect_ms", 0), d.get("within_effect_ms", 0)
+        # v6.9.27 (#2): word the mix/within clauses from each component's OWN SIGN, not
+        # from the overall direction. A negative mix is a shift toward FASTER (lighter)
+        # mixes that lowered the metric — the old text hardcoded "toward slower mixes"
+        # and so printed "-3 ms ... toward slower mixes", contradicting its own number.
+        # Keep the SIGNED value in the text: the validator skips any value <= 15 (which
+        # covers every negative), so a signed token always binds, whereas abs() of a
+        # large negative (e.g. -60) would not be whitelisted. Order by magnitude so the
+        # dominant component leads (replaces the old "only"/"larger part" emphasis,
+        # which assumed both components were positive and additive).
+        def _mix_clause(mx):
+            _dir = ("toward slower page/device/traffic-type mixes" if mx >= 0
+                    else "toward faster (lighter) page/device/traffic-type mixes")
+            return f"a shift in traffic composition {_dir} contributed {fmt_ms(mx)}"
+        def _win_clause(wn):
+            _what = ("segments genuinely slowing on their own" if wn >= 0
+                     else "segments improving on their own")
+            return f"{_what} contributed {fmt_ms(wn)} (holding that mix constant)"
+        _clauses = sorted(
+            [(abs(_win), _win_clause(_win)), (abs(_mix), _mix_clause(_mix))],
+            key=lambda t: t[0], reverse=True)
+        _body = ", and ".join(c for _, c in _clauses)
         if _tot >= 0:
-            # v6.9.14 (P7): don't hardcode "only" on the within part — it is often
-            # the LARGER of the two (e.g. 368 ms of a 392 ms rise). Emphasise
-            # whichever component dominates so "only" never labels the bigger share.
-            if abs(_win) >= abs(_mix):
-                facts["decomposition"] = (
-                    f"Across all traffic, of the {fmt_ms(_tot)} {_stat} increase, {fmt_ms(_mix)} comes "
-                    f"from a shift in traffic composition toward slower page/device/traffic-type mixes, "
-                    f"and the larger part — {fmt_ms(_win)} — from segments genuinely slowing on their "
-                    f"own (holding that mix constant); these two components add up to the whole change.")
-            else:
-                facts["decomposition"] = (
-                    f"Across all traffic, of the {fmt_ms(_tot)} {_stat} increase, {fmt_ms(_mix)} comes "
-                    f"from a shift in traffic composition toward slower page/device/traffic-type mixes "
-                    f"and only {fmt_ms(_win)} from segments genuinely slowing on their own (holding that "
-                    f"mix constant); these two components add up to the whole change.")
+            facts["decomposition"] = (
+                f"Across all traffic, of the {fmt_ms(_tot)} {_stat} increase, {_body}; these two "
+                f"contributions add up to the whole change.")
         else:
             # v6.9.6: negative total = improvement; never call it an "increase".
             facts["decomposition"] = (
                 f"Across all traffic, the {_stat} change of {fmt_ms(_tot)} is a net improvement: "
-                f"{fmt_ms(_mix)} of it is a traffic-composition shift toward lighter "
-                f"page/device/traffic-type mixes, and {fmt_ms(_win)} is segments' own change "
-                f"(holding that mix constant); these two components add up to the whole change.")
+                f"{_body}; these two contributions add up to the whole change.")
         # v6.9.8: surface the reweighting's common support so the split's
         # reliability is visible. A low value means much anomaly traffic has no
         # matching normal-window segment to reweight against, weakening the split.
@@ -2475,31 +2532,39 @@ def build_narrative_facts(findings):
     n, a = b.get("normal") or {}, b.get("anomaly") or {}
     if n.get("landing_share_pct") is not None and a.get("landing_share_pct") is not None:
         if b.get("new_visitor_influx"):
-            cache_note = ""
-            if n.get("client_cacherate_median") is not None:
-                # cache hit rate is a percentage (upstream sends values <= 100)
-                # v6.9.14: when both windows format to the same value (e.g. a
-                # section with no cache data reads 0%), say "held at X" rather
-                # than "from X to X" — the latter is a no-op comparison our own
-                # degenerate-comparison gate rejects, deadlocking the LLM loop.
-                _cr_n=fmt_pct(n['client_cacherate_median'])
-                _cr_a=fmt_pct(a.get('client_cacherate_median', 0))
-                cache_note = (f", and the median browser cache hit rate held at {_cr_n}"
-                              if _cr_n==_cr_a else
-                              f", and the median browser cache hit rate from {_cr_n} to {_cr_a}")
-            # v6.9.1: these audience figures are computed on the FOCUS section, not
-            # the whole site — label the scope so the numbers are not mistaken for
-            # sitewide values (e.g. the section cache median differs from sitewide).
+            # v6.9.28 (#3): cite only the sub-indicators that actually point TOWARD
+            # more first-time visitors — session-entry share RISING and/or browser
+            # cache hit rate FALLING. The new_visitor_influx flag can fire on 2 of 3
+            # signals (e.g. session-entry + referrer) while the cache rate ROSE; the
+            # old text then printed a rising cache rate right before "an indicator of
+            # more first-time visitors", contradicting its own number. Drop any clause
+            # whose direction runs counter to the claim. Numbers stay findings-sourced
+            # so they bind; the direction words ("rose"/"fell") match their signs.
+            # v6.9.1: these figures are computed on the FOCUS section when scoped —
+            # keep the scope label so they are not mistaken for sitewide values.
             scope_seg = b.get("scope")
             scoped = bool(scope_seg and scope_seg != "overall")
             scope_prefix = f"Within {page_token(scope_seg)}, " if scoped else ""
-            subject = "session-entry page views" if scope_prefix else "Session-entry page views"
-            # v6.9.14: same equal-endpoint guard as the cache clause above.
-            _ls_n=fmt_pct(n['landing_share_pct']); _ls_a=fmt_pct(a['landing_share_pct'])
-            _move=(f"held at {_ls_n}" if _ls_n==_ls_a else f"moved from {_ls_n} to {_ls_a}")
-            facts["audience"] = (
-                f"{scope_prefix}{subject} {_move}{cache_note}, an indicator of more "
-                f"first-time visitors, not a cause of the slowdown.")
+            _supp = []
+            _ls_n_v, _ls_a_v = n.get("landing_share_pct"), a.get("landing_share_pct")
+            if _ls_n_v is not None and _ls_a_v is not None and _ls_a_v - _ls_n_v > 0:
+                _supp.append(f"session-entry page views rose from {fmt_pct(_ls_n_v)} to {fmt_pct(_ls_a_v)}")
+            _cr_n_v, _cr_a_v = n.get("client_cacherate_median"), a.get("client_cacherate_median")
+            if _cr_n_v is not None and _cr_a_v is not None and _cr_a_v < _cr_n_v:
+                _supp.append(f"the median browser cache hit rate fell from {fmt_pct(_cr_n_v)} to {fmt_pct(_cr_a_v)}")
+            if _supp:
+                _body = _supp[0] + "".join(f", and {s}" for s in _supp[1:])
+                _body = (scope_prefix + _body) if scope_prefix else (_body[0].upper() + _body[1:])
+                facts["audience"] = (
+                    f"{_body} — an indicator of more first-time visitors, not a cause of the slowdown.")
+            else:
+                # the flag fired on signals not shown here (e.g. a drop in referred
+                # traffic); state the conclusion without a counter-directional number.
+                facts["audience"] = (
+                    f"{scope_prefix}audience-mix signals (such as a drop in referred traffic) point to "
+                    f"more first-time visitors, not a cause of the slowdown." if scope_prefix else
+                    "Audience-mix signals (such as a drop in referred traffic) point to more first-time "
+                    "visitors, not a cause of the slowdown.")
         elif not (findings.get("focus_breakdown")):
             # signal did not fire AND no sub-segment composition shift → state
             # plainly that audience mix is not a factor. (When focus_breakdown is
@@ -2901,6 +2966,14 @@ def build_section_facts(findings):
         sec["Executive Summary"].append(flat["severity_context"])
     if "impact" in flat:
         sec["Executive Summary"].append(flat["impact"])
+    # v6.9.26 (#1): no_action means the sitewide change was below the actionable
+    # threshold. Lead What Changed with that framing so the movers below read as
+    # monitoring items, not a confirmed regression.
+    if (findings.get("verdict") or {}).get("code") == "no_action":
+        sec["What Changed"].append(
+            "The sitewide change did not reach the actionable threshold for this metric, so the "
+            "verdict is no action. The items below are the largest movers in the window, shown for "
+            "monitoring rather than as a confirmed regression.")
     # v6.9.16 (Gap 3): a segment (region/ISP/device) that regressed on its own —
     # even with flat/falling traffic — leads What Changed as the concentration.
     if "segment_concentration" in flat:
@@ -2997,7 +3070,14 @@ def build_section_facts(findings):
         # report has named genuine per-page regressions — that contradicts them.
         genuine_focus = any(r.get("genuine_regression")
                             for r in (findings.get("segments", {}).get("focus_list") or []))
-        if deliv == "degraded" and bool(findings.get("delivery_relevant", True)):
+        # v6.9.26 (#1): under a no_action verdict the fallback must not assert a
+        # delivery regression. State the no-confirmation fact, which genuinely belongs
+        # in What Did Not Change.
+        if (findings.get("verdict") or {}).get("code") == "no_action":
+            sec["What Did Not Change"].append(
+                "The sitewide change stayed below the actionable threshold, so no layer was confirmed "
+                "as a regression in this window.")
+        elif deliv == "degraded" and bool(findings.get("delivery_relevant", True)):
             if genuine_focus:
                 sec["What Did Not Change"].append(
                     "No specific area was spared: the delivery layer (CDN/origin) slowed broadly, "
@@ -3326,7 +3406,7 @@ def route_actions_by_cause(findings, actions):
                        "EdgeWorkers (offload main-thread work)",
                        "front-end release / deploy correlation"],
             "action": (f"Front-end rendering is the dominant layer for {scope} — more than delivery "
-                       f"(first-byte) or pre-request overhead — so start on the front end. Compare the "
+                       f"(waiting) or pre-request overhead — so start on the front end. Compare the "
                        f"resource waterfall and render-blocking resources between the two windows scoped to "
                        f"{scope}, and check for a recent front-end release or third-party tag change "
                        f"targeting it."),
@@ -3342,7 +3422,7 @@ def route_actions_by_cause(findings, actions):
                 "id": "backend_audience_audit",
                 "levers": ["referrer / landing-source review", "device-tier segmentation"],
                 "action": (f"Pre-request overhead rose for {scope} with elevated unattributed nav overhead "
-                           f"(UNO) while first-byte (delivery) was flat — check for an influx of lower-end "
+                           f"(UNO) while waiting (delivery) was flat — check for an influx of lower-end "
                            f"devices, external or missing referrers, or more landing entries; this points at "
                            f"audience/navigation factors rather than the site's own front-end code."),
                 "scope_tag": "app_change"})
@@ -3350,7 +3430,7 @@ def route_actions_by_cause(findings, actions):
             out.append({
                 "id": "pre_request_investigation",
                 "levers": ["redirect / DNS / TLS / connection review", "service worker & Critical-CH audit"],
-                "action": (f"Pre-request overhead rose for {scope} while first-byte (delivery) was flat — the "
+                "action": (f"Pre-request overhead rose for {scope} while waiting (delivery) was flat — the "
                            f"extra time is before the request goes out, so review redirects, DNS/TLS/connection "
                            f"setup, service-worker startup, and any client-hints (Critical-CH) reconnection for "
                            f"that segment rather than the origin response or front-end."),
@@ -3442,9 +3522,21 @@ def derive_hypotheses(findings):
         if gainers:
             names = [humanize_region(r["segment"]) for r in gainers[:2]]
             where = " concentrated in " + " and ".join(names)
-        hyps.append("A marketing campaign or product-announcement event drove "
-                    "a burst of first-time visitors" + where + ", which arrive "
-                    "with empty browser caches and therefore slower first loads.")
+        # v6.9.29 (#4): the "empty browser caches -> slower first loads" mechanism only
+        # applies to paint/load metrics (FCP/LCP), where client-side resource loading
+        # drives the metric. For TTFB (server first byte) and TBT (main-thread) a
+        # first-time visitor's cold browser cache is not the mechanism, so state the
+        # influx as something to verify without the unsupported cache-causal claim.
+        _pk = (findings.get("meta") or {}).get("profile")
+        if _pk in ("lcp", "fcp"):
+            hyps.append("A marketing campaign or product-announcement event drove "
+                        "a burst of first-time visitors" + where + ", which arrive "
+                        "with empty browser caches and therefore slower first loads.")
+        else:
+            hyps.append("A marketing campaign or product-announcement event may have driven "
+                        "a burst of first-time visitors" + where + "; verify whether this influx "
+                        "coincides with the change — it is an audience shift, not by itself a "
+                        "cause of this metric.")
     if findings.get("within_regression", {}).get("within_regression"):
         hyps.append("A content or third-party change may have shipped to the "
                     "affected section shortly before the window, adding to its "
@@ -3461,18 +3553,44 @@ def derive_hypotheses(findings):
         _win = abs(_dec.get("within_effect_ms", 0) or 0)
         _tot = _mix + _win
         _wf = (_win / _tot) if _tot > 1e-9 else None
+        # v6.9.29 (#4): the broad-spread "likely driver" must be consistent with the
+        # metric type AND the observed layer attribution — never name a layer the
+        # evidence shows did not move. delivery/origin is a candidate only for a
+        # delivery-relevant metric whose delivery layer actually rose (or whose
+        # component cause IS delivery); for a main-thread metric (TBT) or when the
+        # rise sits in the front end / pre-request overhead, delivery/origin is
+        # excluded. This previously suggested "a delivery/origin regression" even
+        # when the same report showed first-byte held — contradicting its own evidence.
+        _comp_cause = (findings.get("component_attribution") or {}).get("cause")
+        _deliv_rel = bool(findings.get("delivery_relevant", True))
+        _deliv_degraded = ((findings.get("delivery") or {}).get("verdict") == "degraded")
+        _verify = "release and origin timing" if _deliv_rel else "release timing"
         if _wf is not None and _wf >= 0.60:
+            if not _deliv_rel:
+                _driver = ("a front-end / main-thread change (JavaScript, long tasks, or third-party "
+                           "scripts) or a release touching many page types; verify against release timing")
+            elif _comp_cause == "frontend":
+                _driver = ("a front-end change (a release or third-party script) across many page "
+                           "types; verify against release timing")
+            elif _comp_cause == "nav_overhead":
+                _driver = ("rising pre-request overhead (DNS/TLS/connection, service worker, or "
+                           "unattributed nav overhead) across many page types; verify connection "
+                           "setup and routing")
+            elif _comp_cause == "delivery" or _deliv_degraded:
+                _driver = ("a delivery/origin regression or a release touching many page types; "
+                           "verify against release and origin timing")
+            else:
+                _driver = ("a release or platform change touching many page types; verify against "
+                           "release timing")
             _cause = ("the decomposition attributes it mostly to segments genuinely "
                       "slowing (not composition), so the likely driver is a broad "
-                      "slowdown across many pages — a delivery/origin regression or a "
-                      "release touching many page types; verify against release and "
-                      "origin timing.")
+                      "slowdown across many pages — " + _driver + ".")
         elif _wf is not None and _wf <= 0.40:
             _cause = ("a wide composition shift (or a release touching many page types) "
                       "is the likely driver; verify against release timing.")
         else:
             _cause = ("both a composition shift and genuine slowdown contribute across "
-                      "many pages; verify against release and origin timing.")
+                      "many pages; verify against " + _verify + ".")
         hyps.append("Most of the change is broadly distributed rather than "
                     "localised to the named page types — " + _cause)
     return hyps
@@ -4009,7 +4127,7 @@ def run_v6(csv_path, *, sec_dir, processed_dir=None, metadata_path=None,
     # when front-end rendering rose just as much — that misleads. Reconcile the
     # verdict sentence with the single component cause.
     if verdict_code == "delivery_regression" and (component or {}).get("cause") == "broad":
-        verdict_sentence = ("The regression spans multiple layers — both first-byte/delivery and "
+        verdict_sentence = ("The regression spans multiple layers — both waiting/delivery and "
                             "front-end rendering rose — so investigate both rather than delivery alone.")
 
     def _label_movers(movers, dim):
