@@ -1227,9 +1227,22 @@ def select_verdict(severity, decomp_primary, localization, behavior,
         code="multi_segment_regression" if regression_story else "multi_segment_mix_shift"
     elif mix_material and within_material:
         code="mix_shift_with_local_regression"
-        s=("The slowdown has two compounding causes: a slower page type grew its "
-           "share of traffic AND that section became genuinely slower on its own in "
-           "the anomaly window.")
+        # v6.9.32: the sitewide within-effect being material does NOT mean the
+        # share-growing FOCUS page slowed on its own — on a main-thread (TBT) rise the
+        # genuine self-slowdown often sits in a DEVICE/REGION segment while the focus
+        # page only grew its share. Welding both into one "that section ... slower on
+        # its own" contradicted the body (which says the page did not slow). Only claim
+        # the page self-slowed when focus_regression_split confirmed it; otherwise
+        # attribute the within-effect to a specific segment (named in What Changed).
+        _focus0 = (focus_list[0] if focus_list else {}) or {}
+        if _focus0.get("genuine_regression"):
+            s=("The slowdown has two compounding causes: a slower page type grew its "
+               "share of traffic AND that section became genuinely slower on its own in "
+               "the anomaly window.")
+        else:
+            s=("The slowdown has two compounding causes: a slower page type grew its share "
+               "of traffic AND a specific segment became genuinely slower on its own in the "
+               "anomaly window (named in What Changed).")
         if behavior.get("new_visitor_influx"):
             s+=(" The incoming traffic shows a new-visitor pattern (more session "
                 "entries, fewer referrers, colder browser caches), consistent with a "
@@ -2314,6 +2327,54 @@ def _reqcount_fell(rp, floor_pct=-15.0):
     return False, None, None
 
 
+# ===================== v6.9.32: single resolved primary cause =====================
+def resolve_primary_cause(component, delivery, delivery_relevant):
+    """v6.9.32: ONE authoritative cause-layer that every narrative section reads,
+    so Executive Summary, What Changed, Recommended Actions, Monitoring Notes and
+    What Did Not Change can no longer disagree about whether the driver is the
+    delivery layer (CDN/origin) or the front end.
+
+    Why this exists: the cause used to be decided independently in several places —
+    select_verdict (from delivery_health), build_narrative_facts /
+    route_actions_by_cause / derive_hypotheses (from component_attribution), and the
+    monitoring / What-Did-Not-Change fallbacks (from delivery.verdict). The
+    paint-metric BODY had already migrated to component_attribution.cause while the
+    verdict sentence, monitoring note and What-Did-Not-Change line still read the
+    delivery-health verdict, so a front-end-dominated FCP/LCP rise printed
+    'investigate CDN/origin first' next to 'this is a front-end issue'. This resolves
+    the layer ONCE and the stragglers read it here instead of re-deciding it.
+
+    Authority order:
+      * paint metrics (FCP/LCP): component_attribution.cause is authoritative
+        (delivery | frontend | nav_overhead | backend | broad).
+      * no component split (TTFB / TBT / older data): fall back to delivery_health —
+        'delivery' only when delivery is relevant AND degraded, else None (a
+        mix/within or segment story, not a layer-cause story).
+
+    Returns {"layer": <str|None>, "is_delivery": bool, "source": <str>}.
+    """
+    ca = component or {}
+    if ca.get("cause"):
+        layer = ca["cause"]
+        return {"layer": layer, "is_delivery": (layer == "delivery"),
+                "source": "component_attribution"}
+    if delivery_relevant and (delivery or {}).get("verdict") == "degraded":
+        return {"layer": "delivery", "is_delivery": True, "source": "delivery_health"}
+    return {"layer": None, "is_delivery": False, "source": "none"}
+
+
+def segment_label_and_word(entry):
+    """(human label, dimension word) for a segment self-regression / mover entry
+    keyed by {'dim','segment'}. Single source for the region / ISP / device-type
+    wording reused by the concentration fact, the monitoring note and action
+    routing — so the labels can never drift between those sections."""
+    dim, seg = entry["dim"], entry["segment"]
+    word = {"country": "region", "isp": "network (ISP)",
+            "deviceType": "device type"}.get(dim, dim)
+    label = humanize_region(seg) if dim == "country" else seg
+    return label, word
+
+
 # ===================== v6.1: pre-rendered fact sentences =====================
 def build_narrative_facts(findings):
     """Python writes the sentences for every load-bearing figure; the model is
@@ -2332,9 +2393,7 @@ def build_narrative_facts(findings):
     _na = ((findings.get("verdict") or {}).get("code") == "no_action")
     if _ssr:
         _t = _ssr[0]
-        _dw = {"country": "region", "isp": "network (ISP)",
-               "deviceType": "device type"}.get(_t["dim"], _t["dim"])
-        _lab = humanize_region(_t["segment"]) if _t["dim"] == "country" else _t["segment"]
+        _lab, _dw = segment_label_and_word(_t)
         _lead = ("The largest single-segment movement was in the"
                  if _na else "The regression is concentrated in the")
         if _t.get("traffic_grew"):
@@ -2828,7 +2887,11 @@ def build_narrative_facts(findings):
     # DEGRADED DELIVERY SIGNALS recover — not when a page type's share normalizes.
     fl = findings.get("segments", {}).get("focus_list") or []
     verdict_code = (findings.get("verdict") or {}).get("code")
-    if verdict_code == "delivery_regression":
+    _pc = findings.get("primary_cause") or {}
+    # v6.9.32: monitoring clears on the RESOLVED cause, not verdict_code. A paint
+    # metric whose verdict_code is still 'delivery_regression' but whose resolved
+    # cause is front-end must NOT tell the reader to watch CDN/origin signals.
+    if _pc.get("is_delivery"):
         _DELIV_LABELS = {
             "origintime": "origin response time",
             "edgetime": "edge (CDN) response time",
@@ -2848,13 +2911,28 @@ def build_narrative_facts(findings):
             f"The alert should clear as the degraded delivery signals ({signals}) return to "
             f"their normal range; if delivery recovers but {metric_name} stays elevated, "
             f"re-investigate at the page level.")
-    elif fl:
-        r0 = fl[0]
-        facts["monitoring"] = (
-            f"The alert should clear as {page_token(r0['segment'])} returns toward its "
-            f"baseline share of {fmt_pct(r0['share_normal_pct'])} and its p75 back "
-            f"toward {fmt_ms(r0['p75_normal'])}; if the share normalizes but the p75 "
-            f"stays near {fmt_ms(r0['p75_anomaly'])}, treat it as a genuine regression.")
+    else:
+        # v6.9.32: anchor the entity the BODY actually leads with. When a segment
+        # (device/region/ISP) self-regressed, segment_concentration names it as the
+        # concentration, so monitoring must track THAT — not focus_list[0], which on
+        # e.g. a main-thread (TBT) rise is a page type that only GREW its share and
+        # did not itself slow (the old anchor contradicted the body). Fall back to the
+        # primary focus page type when there is no self-regressing segment.
+        ssr = findings.get("segment_self_regressions") or []
+        if ssr:
+            _t = ssr[0]
+            _lab, _dw = segment_label_and_word(_t)
+            facts["monitoring"] = (
+                f"The alert should clear as the {_lab} {_dw} p75 returns toward its baseline of "
+                f"{fmt_ms(_t['p75_normal'])}; if it stays near {fmt_ms(_t['p75_anomaly'])}, treat it "
+                f"as a genuine regression rather than a passing traffic shift.")
+        elif fl:
+            r0 = fl[0]
+            facts["monitoring"] = (
+                f"The alert should clear as {page_token(r0['segment'])} returns toward its "
+                f"baseline share of {fmt_pct(r0['share_normal_pct'])} and its p75 back "
+                f"toward {fmt_ms(r0['p75_normal'])}; if the share normalizes but the p75 "
+                f"stays near {fmt_ms(r0['p75_anomaly'])}, treat it as a genuine regression.")
 
     # v6.7: scope/impact line for the executive summary.
     # v6.9.6: skip for improved/none/info — "Severity is improved: the change is
@@ -3005,6 +3083,7 @@ def build_section_facts(findings):
         sec["What Did Not Change"].append(flat["audience_stable"])
     delivery = findings.get("delivery") or {}
     has_cdn = "cdncacherate" in (delivery.get("metrics") or {})
+    _pc = findings.get("primary_cause") or {}          # v6.9.32: resolved once, read below
     delivery_relevant = bool(findings.get("delivery_relevant", True))
     metric_name = (findings.get("meta") or {}).get("metric", "this metric")
     # v6.9.1: the CDN cache hit rate is beacon-derived, not the CDN's own figure —
@@ -3025,6 +3104,22 @@ def build_section_facts(findings):
             "CDN and origin delivery metrics show no regression in the anomaly window.")
         if has_cdn:
             sec["What Did Not Change"].append(cdn_caveat)
+    elif delivery.get("verdict") == "degraded" and not _pc.get("is_delivery"):
+        # v6.9.32: delivery metrics moved but are NOT the resolved primary cause. Say so
+        # honestly. This is also where the offload -> edge/origin-time coupling is framed:
+        # a RISING origin share mechanically lifts the blended response time (more requests
+        # served by the slower origin), so it reads as a content-side symptom, not an
+        # independent CDN/origin regression. Number-free -> validator-safe.
+        _pcl = _pc.get("layer")
+        _layer_phrase = {"frontend": "front-end rendering is the dominant layer here",
+                         "nav_overhead": "pre-request overhead is the dominant layer here",
+                         "backend": "pre-request overhead is the dominant layer here",
+                         "broad": "the rise spans several layers, not delivery alone"}.get(
+                             _pcl, "delivery is not the dominant layer here")
+        sec["What Did Not Change"].append(
+            f"CDN and origin response-time metrics did move in the anomaly window, but {_layer_phrase}; "
+            "the rise in origin traffic (cache offload dropping) is most consistent with pages getting "
+            "heavier, i.e. a content-side effect, rather than an independent CDN/origin regression.")
     elif has_cdn and "cdncacherate" in (delivery.get("issues") or []):
         sec.setdefault("What Changed", []).append(cdn_caveat)
     loc = findings.get("localization") or {}
@@ -3077,7 +3172,12 @@ def build_section_facts(findings):
             sec["What Did Not Change"].append(
                 "The sitewide change stayed below the actionable threshold, so no layer was confirmed "
                 "as a regression in this window.")
-        elif deliv == "degraded" and bool(findings.get("delivery_relevant", True)):
+        elif (deliv == "degraded" and bool(findings.get("delivery_relevant", True))
+              and _pc.get("is_delivery")):
+            # v6.9.32: only claim "delivery slowed broadly" when delivery is the RESOLVED
+            # primary cause. Otherwise (front-end/nav_overhead dominant) the degraded-delivery
+            # branch above already stated the honest non-delivery line, so this fallback must
+            # not re-assert a delivery regression and contradict it.
             if genuine_focus:
                 sec["What Did Not Change"].append(
                     "No specific area was spared: the delivery layer (CDN/origin) slowed broadly, "
@@ -3163,6 +3263,15 @@ def delivery_evidence_line(findings):
         # Plain 'origin traffic share' — no repeated '(offload)' tag.
         offload_sentence = (f"Origin traffic share (normal → anomaly): "
                             f"{fmt_pct(n)} → {fmt_pct(a)} ({d:+g}pp){_clar}.")
+    # v6.9.32 (P1): a RISING origin share mechanically lifts the blended edge/origin
+    # response time (more requests served by the slower origin). Under a non-delivery
+    # resolved cause these delivery numbers are a downstream symptom of heavier pages,
+    # not an independent CDN/origin regression — say so. Number-free -> validator-safe.
+    _pc = findings.get("primary_cause") or {}
+    if offload_sentence and v and (v.get("delta") or 0) > 0 and not _pc.get("is_delivery"):
+        offload_sentence += (" This offload drop (more requests reaching origin) by itself raises the "
+                             "blended edge/origin response time, so it is most consistent with pages "
+                             "getting heavier rather than an independent CDN/origin regression.")
     parts = []
     if time_clauses:
         parts.append("Delivery evidence — response times (normal → anomaly): "
@@ -3378,9 +3487,7 @@ def route_actions_by_cause(findings, actions):
     ssr = findings.get("segment_self_regressions") or []
     if ssr:
         _t = ssr[0]
-        _dw = {"country": "region", "isp": "network (ISP)",
-               "deviceType": "device type"}.get(_t["dim"], _t["dim"])
-        _lab = humanize_region(_t["segment"]) if _t["dim"] == "country" else _t["segment"]
+        _lab, _dw = segment_label_and_word(_t)
         scope = f"the {_lab} {_dw}"
     else:
         scope = "the affected segment"
@@ -3670,6 +3777,50 @@ def check_recommendation_scope(report_text, allowed_playbook_actions):
         if term in section:
             offenders.append(f"out-of-scope ({area}): '{term}'")
     return offenders
+
+
+# ============= v6.9.32: cross-section cause-consistency gate =============
+_DELIVERY_FIRST_PHRASES = (
+    "cdn or origin behavior should be investigated first",
+    "investigate the delivery-path regression",
+    "delivery layer (cdn/origin) slowed broadly",
+    "this regression sits in the delivery layer",
+    "degraded delivery signals",
+)
+_NONDELIVERY_PHRASES = (
+    "this is a front-end issue, not delivery",
+    "not delivery (cdn/origin)",
+    "delivery is not a driver",
+    "front-end rendering is the dominant layer",
+    "investigate the front end first",
+)
+
+
+def check_cause_consistency(report_text, findings):
+    """v6.9.32: advisory cross-section check — do all sections agree on WHETHER the
+    driver is the delivery layer? Returns human-readable conflict notes (empty =
+    consistent). It NEVER aborts delivery (v6.9.25): a report is always shipped;
+    this only logs, so a future unconverted consumer is caught at generation time
+    rather than in a customer's inbox.
+
+    The single source of truth is findings.primary_cause (resolve_primary_cause). A
+    conflict is: the report asserts 'investigate delivery first / delivery slowed
+    broadly' while primary_cause is NOT delivery, or asserts 'this is not delivery /
+    delivery is not a driver' while primary_cause IS delivery."""
+    pc = findings.get("primary_cause") or {}
+    is_delivery = bool(pc.get("is_delivery"))
+    low = report_text.lower()
+    issues = []
+    if is_delivery:
+        for p in _NONDELIVERY_PHRASES:
+            if p in low:
+                issues.append(f"non-delivery claim '{p}' under a delivery primary cause")
+    else:
+        for p in _DELIVERY_FIRST_PHRASES:
+            if p in low:
+                issues.append(f"delivery-first claim '{p}' under non-delivery primary "
+                              f"cause (layer={pc.get('layer')})")
+    return sorted(set(issues))
 
 
 
@@ -4122,13 +4273,35 @@ def run_v6(csv_path, *, sec_dir, processed_dir=None, metadata_path=None,
         outliers, within_flags=within_flags,
         focus_selection=focus_selection, coverage=coverage, materiality=verdict_materiality,
         delivery_relevant=METRIC_PROFILE.get("delivery_relevant", True))
-    # v6.9.21 (#5): make the Executive Summary reflect the component cause. A broad,
-    # multi-layer rise must not read as "investigate delivery (CDN/origin) first"
-    # when front-end rendering rose just as much — that misleads. Reconcile the
-    # verdict sentence with the single component cause.
-    if verdict_code == "delivery_regression" and (component or {}).get("cause") == "broad":
-        verdict_sentence = ("The regression spans multiple layers — both waiting/delivery and "
-                            "front-end rendering rose — so investigate both rather than delivery alone.")
+    # v6.9.32: resolve the ONE authoritative cause-layer (see resolve_primary_cause)
+    # and reconcile the verdict SENTENCE to it. We intentionally DO NOT change
+    # verdict_code — it is an internal routing key the playbook matches on; changing
+    # it ripples into match_playbook / the improved-no_action swap. Only the
+    # customer-facing narrative is routed through primary_cause, which decouples the
+    # Executive Summary / Monitoring / What-Did-Not-Change wording from verdict_code
+    # and from delivery_health — the split that produced the delivery-vs-front-end
+    # self-contradiction on paint metrics.
+    primary_cause = resolve_primary_cause(
+        component, delivery, METRIC_PROFILE.get("delivery_relevant", True))
+    print(f"primary cause: layer={primary_cause['layer']} "
+          f"is_delivery={primary_cause['is_delivery']} (source={primary_cause['source']})")
+    # v6.9.21 (#5) + v6.9.32: when select_verdict said 'delivery_regression' (from
+    # delivery_health) but the resolved cause is NOT delivery, rewrite the sentence to
+    # the real layer. Previously only the 'broad' case was handled, so a
+    # frontend/nav_overhead cause slipped through as 'investigate delivery first'.
+    if verdict_code == "delivery_regression" and not primary_cause["is_delivery"]:
+        _pl = primary_cause["layer"]
+        if _pl == "broad":
+            verdict_sentence = ("The regression spans multiple layers — both waiting/delivery and "
+                                "front-end rendering rose — so investigate both rather than delivery alone.")
+        elif _pl == "frontend":
+            verdict_sentence = ("Front-end rendering is the dominant layer of this rise — more than "
+                                "waiting (delivery) or pre-request overhead — so investigate the front "
+                                "end first, not CDN/origin.")
+        elif _pl in ("nav_overhead", "backend"):
+            verdict_sentence = ("The rise is dominated by pre-request overhead (redirects, DNS/TLS/"
+                                "connection, service worker, client-hints restart), not the CDN/origin "
+                                "response or the front end — investigate that first.")
 
     def _label_movers(movers, dim):
         out = []
@@ -4217,6 +4390,7 @@ def run_v6(csv_path, *, sec_dir, processed_dir=None, metadata_path=None,
     }
     findings["segment_self_regressions"] = segment_self_regressions   # v6.9.16 (Gap 3)
     findings["component_attribution"] = component                     # v6.9.17 (Gap 2)
+    findings["primary_cause"] = primary_cause                         # v6.9.32 (single cause)
     # v6.9.17 (Gap 2): materially GROWING regions (reuse new_segment_probe's vetted
     # growth detection — notable_shift / surge — not a 1pp nudge) gate the offload
     # action and name it. Empty here means no region grew -> no offload misfire.
@@ -4403,11 +4577,31 @@ def run_v6(csv_path, *, sec_dir, processed_dir=None, metadata_path=None,
     print(f"report source: {report_source}\n")
     print(report_md)
 
+    # v6.9.32: advisory cross-section cause-consistency check. NEVER aborts (v6.9.25):
+    # a report is always shipped. A warning here means a section still disagrees with
+    # the resolved primary_cause — the recurrence signal we want to catch at
+    # generation time, not in a customer's inbox.
+    _cc = check_cause_consistency(report_md, findings)
+    if _cc:
+        print(f"[CAUSE-CONSISTENCY WARN] sections disagree with primary_cause "
+              f"(layer={primary_cause['layer']}, is_delivery={primary_cause['is_delivery']}):")
+        for _c in _cc:
+            print("   -", _c)
+
 
     # Cell 13 — Step I: email assembly + send (env-configured, DRY_RUN by default)
+    # v6.9.32: the subject label follows the RESOLVED cause so it can no longer say
+    # "delivery regression" when the body concluded front-end. verdict_code is kept
+    # for routing; this only relabels the human-facing suffix.
+    _subj_verdict = verdict_code.replace('_', ' ')
+    if verdict_code == "delivery_regression" and not primary_cause["is_delivery"]:
+        _subj_verdict = {"frontend": "front-end regression",
+                         "nav_overhead": "pre-request overhead regression",
+                         "backend": "pre-request overhead regression",
+                         "broad": "multi-layer regression"}.get(primary_cause["layer"], "regression")
     email_subject = subject_prefix + (f"[{severity.upper()}] {timer_name} p75 "
                      f"{win['normal']['p75']} -> {win['anomaly']['p75']}ms "
-                     f"({win['delta_p75_pct']:+}%) — {verdict_code.replace('_',' ')}")
+                     f"({win['delta_p75_pct']:+}%) — {_subj_verdict}")
     email_plain = "\n".join([f"# {timer_name} anomaly report", "",
                               findings["headline"]["transition_sentence"], "",
                               report_md])
