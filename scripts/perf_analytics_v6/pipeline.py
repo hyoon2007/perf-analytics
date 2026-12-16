@@ -860,6 +860,78 @@ def quantile_decomposition(df, dim, q=0.75, timer_col="timer", label_col="label"
             "common_support_pct": round(covered * 100, 1)}
 
 
+def influx_decomposition(df, dims=("isp", "country"), q=0.75,
+                         timer_col="timer", label_col="label"):
+    """v6.9.34 (#10a): detect when a metric change is driven by an UNBASELINED
+    traffic influx (a new/low-baseline segment flooding the anomaly window) rather
+    than a genuine slowdown.
+
+    This is the deliberate COMPLEMENT of quantile_decomposition. That function
+    reweights NORMAL rows to the ANOMALY composition, so any segment absent from
+    the normal window (the unbaselined influx itself) is EXCLUDED from the
+    counterfactual and its effect lands in `within` — which is exactly how a
+    datacenter/bot influx got mis-booked as a "genuine slowdown" on 2026-12-15
+    (LCP +4,767ms 99% / TBT +894ms 96%). Here we reweight ANOMALY rows to the
+    NORMAL composition: a value with ~0 normal share gets weight ~0, so the
+    counterfactual is the metric WITH the influx removed, and
+    MIX = anomaly - counterfactual = the influx's contribution.
+
+    dims are deliberately the ones where influx appears as NEW segment VALUES
+    (isp, country) — NOT origin_flag (a baselined delivery axis; its offload shift
+    is a genuine mechanism handled elsewhere, not an influx). Returns the dim with
+    the LARGEST mix effect plus `unbaselined_share_pct` (anomaly share whose normal
+    share is ~0) so callers can require a GENUINE unbaselined influx and never gate
+    on a baselined `notable_shift` (e.g. US share doubling) — see v6.9.9, which
+    warns that treating a reweightable baselined segment as contamination wrongly
+    suppresses a real regression."""
+    is_norm = df[label_col] == 0
+    if int(is_norm.sum()) == 0 or int((~is_norm).sum()) == 0:
+        return None
+    q_n = float(df.loc[is_norm, timer_col].quantile(q))
+    q_a = float(df.loc[~is_norm, timer_col].quantile(q))
+    d_total = q_a - q_n
+    best = None
+    for dim in dims:
+        if dim not in df.columns:
+            continue
+        key = df[dim].astype(str)
+        cn = key[is_norm].value_counts()
+        ca = key[~is_norm].value_counts()
+        if ca.empty:
+            continue
+        Nn, Na = int(is_norm.sum()), int((~is_norm).sum())
+        sn = cn / Nn                           # normal share (fraction) per value
+        sa = ca / Na                           # anomaly share (fraction) per value
+        w = key[~is_norm].map(lambda s: (sn.get(s, 0.0) / sa[s]) if s in sa.index else 0.0)
+        q_cf = weighted_quantile(df.loc[~is_norm, timer_col], w, q)
+        if q_cf != q_cf:                      # nan: no baselined anomaly rows to reweight onto
+            continue
+        mix = q_a - q_cf
+        # 'surge/unbaselined' VALUES mirror new_segment_probe (min_anom_share=3%,
+        # surge_ratio=5x, min_normal_n=150) so the gate keys on the SAME notion of a
+        # genuine influx and NEVER on a baselined notable_shift (v6.9.9). A tiny but
+        # non-zero baseline (e.g. Amazon.com 0.4%->25.7% = 64x) is still a surge.
+        surge = []
+        for s in sa.index:
+            a_pct = float(sa[s]) * 100.0
+            if a_pct < 3.0:
+                continue
+            c0 = int(cn.get(s, 0)); n_pct = float(sn.get(s, 0.0)) * 100.0
+            if (c0 < 150) or (n_pct == 0.0) or (a_pct / n_pct >= 5.0):
+                surge.append((s, round(a_pct, 1)))
+        surge.sort(key=lambda x: -x[1])
+        unbaselined_share = float(sum(a for _, a in surge))     # already a percentage
+        rec = {"dim": dim, "q_normal": round(q_n, 1), "q_counterfactual": round(q_cf, 1),
+               "q_anomaly": round(q_a, 1), "total_delta_ms": round(d_total, 1),
+               "mix_effect_ms": round(mix, 1), "within_effect_ms": round(q_cf - q_n, 1),
+               "mix_fraction": round(mix / d_total, 3) if abs(d_total) > 1e-9 else 0.0,
+               "unbaselined_share_pct": round(unbaselined_share, 1),
+               "unbaselined_top": [s for s, _ in surge[:3]]}
+        if best is None or rec["mix_effect_ms"] > best["mix_effect_ms"]:
+            best = rec
+    return best
+
+
 def effect_materiality(decomp, abs_floor_ms=50, rel_floor=0.20):
     """An effect counts toward the verdict only if it is both absolutely and
     relatively meaningful, so trivial residuals do not flip the storyline."""
@@ -1378,7 +1450,27 @@ def render_fallback_report(f):
         lines.append("The sitewide change did not reach the actionable threshold for this metric, so "
                      "the verdict is no action; the items below are the largest movers in the window, "
                      "shown for monitoring rather than as a confirmed regression.")
-    focus_list=f["segments"].get("focus_list") or []
+    # v6.9.34 (#10a): on an unbaselined-influx reclassify, LEAD with the honest
+    # composition split and SUPPRESS the per-page "became slower on its own" lines +
+    # delivery evidence — the whole change is a composition artifact (mirror of the
+    # LLM-path suppression in build_section_facts), so welding a self-slowdown or a
+    # CDN/origin line onto it would recreate the contradiction.
+    _influx_reclass = (((f.get("primary_cause") or {}).get("layer")) == "influx")
+    _ix = f.get("influx") or {}
+    if _influx_reclass and _ix:
+        _dw = {"isp": "network", "country": "region"}.get(_ix["dim"], _ix["dim"])
+        _itop = ", ".join((_ix.get("unbaselined_top") or [])[:3]) or "new segments"
+        lines.append(
+            f"- Most of the change is a traffic-composition shift at the {_dw} level: reweighting the "
+            f"anomaly window to the normal {_dw} mix brings the metric back to {fmt_ms(_ix['q_counterfactual'])} "
+            f"(from {fmt_ms(_ix['q_anomaly'])}). Of the {fmt_ms(_ix['total_delta_ms'])} change, "
+            f"{fmt_ms(_ix['mix_effect_ms'])} is this surge of new / low-baseline {_dw} traffic (led by "
+            f"{_itop}) and only {fmt_ms(_ix['within_effect_ms'])} is a genuine slowdown at the normal mix.")
+        lines.append(
+            "- A large low-baseline influx from hosting / datacenter networks is often non-human (bots, "
+            "scrapers, synthetic monitoring, or paid-ad clicks); verify the source before treating it as a "
+            "site regression.")
+    focus_list = [] if _influx_reclass else (f["segments"].get("focus_list") or [])
     if focus_list:
         for r in focus_list:
             tok=from_token(r["segment"])
@@ -1397,7 +1489,7 @@ def render_fallback_report(f):
         extra=f["segments"].get("additional_count", 0)
         if extra:
             lines.append(f"- Plus {extra} more page type(s) with smaller contributions.")
-    else:
+    elif not _influx_reclass:
         # v6.9.12 (Fix #3): skip the catch-all 'other' bucket here too — when no
         # real page type qualifies as focus, don't list 'other' as a pseudo-page;
         # its rise is covered by the other_watch note below.
@@ -1407,7 +1499,8 @@ def render_fallback_report(f):
                          f"p75 {fmt_ms(mv['p75_normal'])} to {fmt_ms(mv['p75_anomaly'])}")
     # v6.9.13: for a delivery_regression, print the CDN/origin numbers (origin/edge
     # time, offload) that drove the verdict — same evidence block as the LLM path.
-    _dev = delivery_evidence_line(f)
+    # v6.9.34 (#10a): suppressed on an influx reclassify (delivery is not the cause).
+    _dev = None if _influx_reclass else delivery_evidence_line(f)
     if _dev:
         lines.append(f"- {_dev}")
     b=f.get("behavior", {})
@@ -1522,6 +1615,10 @@ def render_fallback_report(f):
         "segment_regression":[
             "Debug the slowed segments individually (page weight, third-party tags, recent releases).",
             "Compare resource waterfalls between windows for the affected segments."],
+        "unbaselined_influx":[
+            "Verify the new/surging traffic source before treating this as a site regression: a large low-baseline influx from hosting/datacenter networks is often non-human (bots, scrapers, synthetic monitoring, or paid-ad clicks).",
+            "If the influx is non-human, exclude those networks/ASNs from the performance metric and alerting so they do not distort the p75.",
+            "If it is a genuine audience event (campaign or launch), re-baseline against it rather than reading the composition shift as a front-end or delivery regression."],
         "no_action":[
             "No action required; continue monitoring.",
             "Consider percentile-based alerting to reduce sensitivity to extreme-duration beacons."],
@@ -2102,6 +2199,24 @@ def collect_resource_numbers(findings):
     return nums
 
 
+def collect_influx_numbers(findings):
+    """v6.9.34 (#10a): the influx fact legitimately states the reweight split
+    (counterfactual/anomaly p75 and the mix/within ms) in a sentence that also
+    contains the word 'traffic' — itself a binding keyword whose allowed values are
+    shares/counts, not ms. Preapprove the influx figures (like resource numbers) so
+    the honest composition split is not flagged as a 'number used with traffic'."""
+    ix = findings.get("influx") if isinstance(findings, dict) else None
+    if not isinstance(ix, dict):
+        return set()
+    nums = set()
+    for k in ("q_normal", "q_counterfactual", "q_anomaly", "total_delta_ms",
+              "mix_effect_ms", "within_effect_ms"):
+        v = ix.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            nums.add(round(float(v), 2))
+    return nums
+
+
 def self_check_supplied_text(findings_or_facts, bindings, allowed_numbers):
     """Guard rail learned the hard way three times (the '103' lever, the
     pre-written fact sentences, the localization sentence): ANY text we give the
@@ -2118,7 +2233,7 @@ def self_check_supplied_text(findings_or_facts, bindings, allowed_numbers):
     # (request count / byte weight) that share a sentence with 'p75'. Exempt them
     # from both the binding check and the whitelist check.
     supplied_literals = LABEL_LITERAL_NUMBERS | (
-        collect_resource_numbers(findings_or_facts)
+        collect_resource_numbers(findings_or_facts) | collect_influx_numbers(findings_or_facts)
         if isinstance(findings_or_facts, dict) else set())
     allowed_with_labels = set(allowed_numbers) | supplied_literals
     bugs = []
@@ -2612,6 +2727,31 @@ def build_narrative_facts(findings):
             "reweighted rather than the page slowing on its own; treat the genuine-slowdown share "
             "as an upper bound until the traffic source is verified.")
 
+    # v6.9.34 (#10a): when an unbaselined influx explains the change, state the HONEST
+    # isp/country-level split (the complement reweight — see influx_decomposition) and
+    # name the surge segments. All numbers live in findings["influx"] so collect_numbers
+    # whitelists them; no bare percentage (v6.9.11). On a reclassify this REPLACES the
+    # page/device decomposition fact (whose "genuine slowing contributed X" is the
+    # artifact) and drops its off-axis common-support line; on a caveat it is added
+    # alongside. Consumers that would weld a sub-layer cause (segment_concentration,
+    # component_cause) are suppressed in build_section_facts when primary_cause=influx.
+    _ix = findings.get("influx") or {}
+    if _ix.get("gate") in ("reclassify", "caveat"):
+        _dw = {"isp": "network", "country": "region"}.get(_ix["dim"], _ix["dim"])
+        _top = ", ".join(_ix.get("unbaselined_top", [])[:3]) or "new segments"
+        facts["influx"] = (
+            f"Most of the change is a traffic-composition shift at the {_dw} level: reweighting "
+            f"the anomaly window to the normal {_dw} mix brings the metric back to "
+            f"{fmt_ms(_ix['q_counterfactual'])} (from {fmt_ms(_ix['q_anomaly'])}). Of the "
+            f"{fmt_ms(_ix['total_delta_ms'])} change, {fmt_ms(_ix['mix_effect_ms'])} is this surge of "
+            f"new / low-baseline {_dw} traffic (led by {_top}) and only {fmt_ms(_ix['within_effect_ms'])} "
+            f"is a genuine slowdown at the normal mix. A large low-baseline influx from hosting / "
+            f"datacenter networks is often non-human (bots, scrapers, synthetic monitoring, or "
+            f"paid-ad clicks) — verify the source before treating it as a site regression.")
+        if _ix.get("gate") == "reclassify":
+            facts["decomposition"] = facts["influx"]
+            facts.pop("decomposition_support", None)
+
     # v6.9.1 FIX: only assert a "new-visitor" audience shift when the
     # new_visitor_influx signal actually fired. Previously this sentence was
     # emitted unconditionally and hardcoded "more first-time visitors", so on
@@ -3082,12 +3222,20 @@ def build_section_facts(findings):
             "The sitewide change did not reach the actionable threshold for this metric, so the "
             "verdict is no action. The items below are the largest movers in the window, shown for "
             "monitoring rather than as a confirmed regression.")
+    # v6.9.34 (#10a): when the change is reclassified as an unbaselined influx, LEAD
+    # What Changed with the honest composition split and SUPPRESS the sub-layer claims
+    # (segment_concentration, component_cause, delivery evidence) — the whole change is
+    # a composition artifact, so welding "front-end dominant" or "Desktop self-slowdown"
+    # onto it would recreate the contradiction primary_cause is meant to prevent.
+    _influx_reclass = (((findings.get("primary_cause") or {}).get("layer")) == "influx")
+    if _influx_reclass and "influx" in flat:
+        sec["What Changed"].append(flat["influx"])
     # v6.9.16 (Gap 3): a segment (region/ISP/device) that regressed on its own —
     # even with flat/falling traffic — leads What Changed as the concentration.
-    if "segment_concentration" in flat:
+    if not _influx_reclass and "segment_concentration" in flat:
         sec["What Changed"].append(flat["segment_concentration"])
     # v6.9.17 (Gap 2): which layer the rise lives in (delivery/backend/frontend).
-    if "component_cause" in flat:
+    if not _influx_reclass and "component_cause" in flat:
         sec["What Changed"].append(flat["component_cause"])
     for key, sentence in flat.items():
         if key.startswith("section::"):
@@ -3095,11 +3243,16 @@ def build_section_facts(findings):
     # v6.9.13: for a delivery_regression, show the actual CDN/origin numbers that
     # drove the verdict (origin/edge time, offload) — previously named but never
     # quantified anywhere in the report.
-    _dev = delivery_evidence_line(findings)
+    _dev = None if _influx_reclass else delivery_evidence_line(findings)
     if _dev:
         sec["What Changed"].append(_dev)
-    for key in ("focus_growth", "new_segment", "notable_shift", "decomposition",
-                "decomposition_support", "decomposition_caveat", "audience", "client_side", "coverage"):
+    # On a reclassify the influx fact already carries the decomposition split (it
+    # replaced facts["decomposition"]); skip those keys so it is not duplicated.
+    _wc_keys = (("focus_growth", "new_segment", "notable_shift", "audience", "client_side", "coverage")
+                if _influx_reclass else
+                ("focus_growth", "new_segment", "notable_shift", "influx", "decomposition",
+                 "decomposition_support", "decomposition_caveat", "audience", "client_side", "coverage"))
+    for key in _wc_keys:
         if key in flat:
             sec["What Changed"].append(flat[key])
     for key, sentence in flat.items():
@@ -3511,6 +3664,27 @@ def route_actions_by_cause(findings, actions):
     component columns — so the 'growing region' misfire is fixed on older data too;
     the frontend/backend routing only adds/removes layer actions when a cause is
     identified."""
+    # v6.9.34 (#10a): when the resolved cause is an unbaselined influx, the ONLY
+    # appropriate remediation is to verify/exclude the traffic source — NOT a
+    # front-end or delivery investigation (which route_actions_by_cause would
+    # otherwise bolt on from the paint component cause, recreating the contradiction
+    # primary_cause is meant to prevent). Return the single influx action.
+    if ((findings.get("primary_cause") or {}).get("layer")) == "influx":
+        _ix = findings.get("influx") or {}
+        _dw = {"isp": "network", "country": "region"}.get(_ix.get("dim"), _ix.get("dim") or "segment")
+        _top = ", ".join((_ix.get("unbaselined_top") or [])[:2]) or "new segments"
+        return [{
+            "id": "verify_influx_source",
+            "levers": ["traffic-source / ASN audit", "bot & synthetic-monitor filtering",
+                       "metric & alert exclusion of datacenter networks"],
+            "action": (f"Most of this change is a surge of new, low-baseline {_dw} traffic (led by "
+                       f"{_top}), not a site slowdown. Verify the source first: a large low-baseline "
+                       f"influx from hosting / datacenter networks is often non-human (bots, scrapers, "
+                       f"synthetic monitoring, or paid-ad clicks). If non-human, exclude those networks "
+                       f"from the metric and alerting; if it is a genuine audience event (campaign or "
+                       f"launch), re-baseline against it rather than reading the composition shift as a "
+                       f"front-end or delivery regression."),
+            "scope_tag": "traffic_source"}]
     ca = findings.get("component_attribution") or {}
     cause = ca.get("cause")
     growing = findings.get("growing_regions") or []
@@ -3649,6 +3823,17 @@ def derive_hypotheses(findings):
     """Findings-consistent external explanations. Deterministic seeds the LLM
     may phrase; each is explicitly a hypothesis, never asserted as fact."""
     hyps = []
+    # v6.9.34 (#10a): when the change is an unbaselined influx, LEAD with the
+    # verify-the-source / possibly-non-human hypothesis so it frames the rest.
+    _ix = findings.get("influx") or {}
+    if _ix.get("gate") in ("reclassify", "caveat"):
+        _dw = {"isp": "network", "country": "region"}.get(_ix.get("dim"), _ix.get("dim") or "segment")
+        _top = ", ".join((_ix.get("unbaselined_top") or [])[:2]) or "new segments"
+        hyps.append(
+            f"A surge of new, low-baseline {_dw} traffic (led by {_top}) entered the anomaly "
+            f"window; influxes from hosting / datacenter networks are frequently non-human (bots, "
+            f"scrapers, synthetic monitoring, or paid-ad clicks) rather than a real audience — "
+            f"verify the source before treating the change as a site regression.")
     beh = findings.get("behavior", {})
     if beh.get("new_visitor_influx"):
         where = ""
@@ -3674,12 +3859,18 @@ def derive_hypotheses(findings):
                         "a burst of first-time visitors" + where + "; verify whether this influx "
                         "coincides with the change — it is an audience shift, not by itself a "
                         "cause of this metric.")
-    if findings.get("within_regression", {}).get("within_regression"):
+    # v6.9.34 (#10a): on an influx reclassify, suppress the "a release/third-party
+    # change slowed the section" and the broad-slowdown hypotheses below — both read
+    # the page/device within-effect, which is exactly the influx artifact; emitting
+    # them would contradict the composition-shift verdict (the TBT mis-report showed
+    # the broad-spread branch asserting a "front-end broad slowdown" under influx).
+    _influx_reclass = (_ix.get("gate") == "reclassify")
+    if not _influx_reclass and findings.get("within_regression", {}).get("within_regression"):
         hyps.append("A content or third-party change may have shipped to the "
                     "affected section shortly before the window, adding to its "
                     "load time independently of the traffic shift.")
     cov = findings.get("coverage")
-    if cov and not cov.get("sufficient"):
+    if cov and not cov.get("sufficient") and not _influx_reclass:
         # v6.9.14 (P2): "broadly distributed" is a LOCATION fact (coverage). The
         # MECHANISM (composition shift vs genuine slowdown) must be read from the
         # decomposition, not assumed — otherwise this hypothesis can claim a
@@ -4338,6 +4529,43 @@ def run_v6(csv_path, *, sec_dir, processed_dir=None, metadata_path=None,
                                 "connection, service worker, client-hints restart), not the CDN/origin "
                                 "response or the front end — investigate that first.")
 
+    # v6.9.34 (#10a): unbaselined-influx gate. A metric change dominated by a SURGE of
+    # new/low-baseline traffic (datacenter/bot/campaign) is a composition artifact, not a
+    # genuine slowdown — the 2026-12-15 LCP (+4,767ms, 99% ISP-mix) and TBT (+894ms, 96%)
+    # mis-reports. influx_decomposition reweights the anomaly window to the NORMAL
+    # isp/country mix (the complement of quantile_decomposition, which excludes
+    # unbaselined segments and so mis-books them as 'within'). Reclassify when >=60% of
+    # the change (the line-2315 dominant-share convention) disappears at the normal mix
+    # AND that is driven by genuinely unbaselined/surge segments (new_segment_probe logic,
+    # NOT a baselined notable_shift — v6.9.9). 0.4-0.6 => caveat only, keep the verdict.
+    # NEVER aborts delivery (v6.9.25); the within figure stays visible in the body.
+    influx = influx_decomposition(df, dims=("isp", "country"), timer_col=TIMER_COL, label_col=LABEL_COL)
+    influx_gate = None
+    if (influx and severity not in ("none", "info", "improved")
+            and abs(influx["total_delta_ms"]) >= SEVERITY_FLOOR_MS
+            and influx["unbaselined_share_pct"] >= 20.0):
+        if influx["mix_fraction"] >= 0.60:
+            influx_gate = "reclassify"
+        elif influx["mix_fraction"] >= 0.40:
+            influx_gate = "caveat"
+    if influx is not None:
+        influx["gate"] = influx_gate
+    if influx_gate == "reclassify":
+        verdict_code = "unbaselined_influx"
+        _dw = {"isp": "network", "country": "region"}.get(influx["dim"], influx["dim"])
+        _top = ", ".join(influx["unbaselined_top"][:2]) or "new segments"
+        # number-free (v6.9.11): the ms/pct split lives in the influx fact, which binds.
+        verdict_sentence = (
+            f"Most of the change is a surge of new, low-baseline {_dw} traffic (led by "
+            f"{_top}); at the normal traffic mix the metric barely moves, so this is a "
+            f"composition shift, not a genuine site slowdown. Verify the traffic source "
+            f"first — a large low-baseline influx from hosting/datacenter networks is "
+            f"often non-human (bots, scrapers, synthetic monitoring, or paid-ad clicks).")
+        primary_cause = {"layer": "influx", "is_delivery": False, "source": "influx_gate"}
+        print(f"[#10a] influx gate RECLASSIFY: dim={influx['dim']} "
+              f"mix_fraction={influx['mix_fraction']} unbaselined={influx['unbaselined_share_pct']}% "
+              f"-> verdict=unbaselined_influx")
+
     def _label_movers(movers, dim):
         out = []
         for r in movers:
@@ -4426,6 +4654,7 @@ def run_v6(csv_path, *, sec_dir, processed_dir=None, metadata_path=None,
     findings["segment_self_regressions"] = segment_self_regressions   # v6.9.16 (Gap 3)
     findings["component_attribution"] = component                     # v6.9.17 (Gap 2)
     findings["primary_cause"] = primary_cause                         # v6.9.32 (single cause)
+    findings["influx"] = influx                                        # v6.9.34 (#10a): unbaselined-influx decomposition + gate
     # v6.9.17 (Gap 2): materially GROWING regions (reuse new_segment_probe's vetted
     # growth detection — notable_shift / surge — not a 1pp nudge) gate the offload
     # action and name it. Empty here means no region grew -> no offload misfire.
