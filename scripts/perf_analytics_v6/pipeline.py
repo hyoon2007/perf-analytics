@@ -2208,6 +2208,14 @@ def segment_self_regression_scan(df, dims, timer_col="timer", label_col="label",
             pn = _p75(m_n); pa = _p75(m_a)
             if not (pn == pn and pa == pa):
                 continue
+            # v6.9.33 (#9 guard): a hotspot must have slowed in ABSOLUTE terms. A
+            # segment whose p75 fell can still have positive excess when the whole
+            # site improved more, but it is not "where the regression concentrated"
+            # — and the concentration template says "p75 rose from pn to pa", which
+            # contradicts pa < pn. Require a real slowdown. (Widening the scan to
+            # connectiontype in #9 surfaced this latent case; the guard fixes all dims.)
+            if (pa - pn) <= 0:
+                continue
             sn = nn / tot_n * 100.0; sa = na / tot_a * 100.0
             excess = (pa - pn) - site_delta
             if excess_floor is not None:
@@ -2244,7 +2252,7 @@ def segment_self_regression_scan(df, dims, timer_col="timer", label_col="label",
         pn2, pa2 = _p75(sub_n), _p75(sub_a)
         kn, ka = (is_n & keep), ((~is_n) & keep)
         sd2 = (_p75(ka) - _p75(kn))
-        if not (pn2 == pn2 and pa2 == pa2) or ((pa2 - pn2) - sd2) < excess_floor:
+        if not (pn2 == pn2 and pa2 == pa2) or (pa2 - pn2) <= 0 or ((pa2 - pn2) - sd2) < excess_floor:
             continue                                      # explained by a named hotspot -> drop
         selected.append(r)
         claimed = claimed | cm
@@ -2370,8 +2378,20 @@ def segment_label_and_word(entry):
     routing — so the labels can never drift between those sections."""
     dim, seg = entry["dim"], entry["segment"]
     word = {"country": "region", "isp": "network (ISP)",
-            "deviceType": "device type"}.get(dim, dim)
-    label = humanize_region(seg) if dim == "country" else seg
+            "deviceType": "device type",
+            "connectiontype": "connection type"}.get(dim, dim)
+    if dim == "country":
+        label = humanize_region(seg)
+        # v6.9.33 (#10d): several region names already carry an article ("the United
+        # States", "the UK", "the Philippines", "the UAE", "the Netherlands", "the
+        # Levant"). Every caller of this helper prepends "the {label} {word}", which
+        # doubled it to "the the United States region". Strip a leading article here;
+        # standalone uses of humanize_region (e.g. "the United States grew …") are
+        # unaffected because they do not go through this helper.
+        if label[:4].lower() == "the ":
+            label = label[4:]
+    else:
+        label = seg
     return label, word
 
 
@@ -2391,6 +2411,12 @@ def build_narrative_facts(findings):
     # as a confirmed regression. Reframe the wording (numbers unchanged) so the body
     # no longer asserts "the regression is concentrated ..." under a no-action headline.
     _na = ((findings.get("verdict") or {}).get("code") == "no_action")
+    # v6.9.33 (#8): for a delivery-cause verdict the segment's rise IS the delivery
+    # regression surfacing here, not an app/page-level 'self-slowdown'. Route the
+    # tail through primary_cause (single source) so this concentration line can't
+    # read as a parallel cause welded onto the delivery verdict. For TTFB (component
+    # None) primary_cause falls back to delivery_health, so a delivery TTFB lands here.
+    _is_deliv = bool((findings.get("primary_cause") or {}).get("is_delivery"))
     if _ssr:
         _t = _ssr[0]
         _lab, _dw = segment_label_and_word(_t)
@@ -2408,7 +2434,9 @@ def build_narrative_facts(findings):
                     f"{_lead} {_lab} {_dw}: its p75 rose from "
                     f"{fmt_ms(_t['p75_normal'])} to {fmt_ms(_t['p75_anomaly'])} and its traffic share also "
                     f"grew from {fmt_pct(_t['share_normal_pct'])} to {fmt_pct(_t['share_anomaly_pct'])}, so "
-                    f"part of the sitewide rise is this segment growing and part is it slowing on its own.")
+                    f"part of the sitewide rise is this segment growing and "
+                    + ("part is its delivery (CDN + origin) slowing."
+                       if _is_deliv else "part is it slowing on its own."))
         else:
             # v6.9.25: when the share did not move at the reported precision both
             # endpoints format to the same value, and "from X to X" is a degenerate
@@ -2432,8 +2460,10 @@ def build_narrative_facts(findings):
             else:
                 facts["segment_concentration"] = (
                     f"{_lead} {_lab} {_dw}: its p75 rose from "
-                    f"{fmt_ms(_t['p75_normal'])} to {fmt_ms(_t['p75_anomaly'])} {_share_clause} — a genuine "
-                    f"self-slowdown in this segment, not a traffic-mix effect.")
+                    f"{fmt_ms(_t['p75_normal'])} to {fmt_ms(_t['p75_anomaly'])} {_share_clause} — "
+                    + ("the delivery regression (CDN + origin) concentrates here, not a traffic-mix effect."
+                       if _is_deliv else
+                       "a genuine self-slowdown in this segment, not a traffic-mix effect."))
 
     # v6.9.17 (Gap 2): which LAYER the paint-metric rise lives in. Reads the single
     # `cause` so the story can't send the reader to the wrong layer. No 'p75'/'share'
@@ -4106,8 +4136,13 @@ def run_v6(csv_path, *, sec_dir, processed_dir=None, metadata_path=None,
     # v6.9.16 (Gap 3): generic scan for a segment (region/ISP/device) that slowed
     # on its OWN — even with flat/falling traffic — which the traffic-growth
     # probes above miss. No value is hard-coded; every dim value is tested alike.
+    # v6.9.33 (#9): scan the shared SECONDARY_DIMS (country, connectiontype,
+    # deviceType, isp) instead of a hand-maintained subset. connectiontype was in
+    # SECONDARY_DIMS and used by the decomposition / new-segment probes but was
+    # dropped only here — an inconsistency, not a deliberate exclusion. browser/os
+    # stay out by design (collinear with device; client-side, less delivery-actionable).
     segment_self_regressions = segment_self_regression_scan(
-        df, ["country", "isp", "deviceType"], TIMER_COL, LABEL_COL,
+        df, SECONDARY_DIMS, TIMER_COL, LABEL_COL,
         min_n=MIN_SEG_N, floor_ms=SEVERITY_FLOOR_MS, excess_floor=EFFECT_FLOOR_MS)
     if segment_self_regressions:
         print("segment self-regressions:", [(s["dim"], s["segment"],
