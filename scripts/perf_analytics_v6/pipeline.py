@@ -932,6 +932,84 @@ def influx_decomposition(df, dims=("isp", "country"), q=0.75,
     return best
 
 
+# ============================ v6.9.35 (#10b) datacenter / bot influx detector ===========================
+_DC_NET_CACHE = None
+
+
+def load_datacenter_networks():
+    """v6.9.35 (#10b): load the hosting/datacenter network-NAME fragments from the
+    config FILE (decision c: maintainable list, not a code constant). The mPulse
+    'isp' field is a network NAME, so matching is a case-insensitive substring test.
+    Resolution order: $DATACENTER_NETWORKS_FILE, the file beside this module, the
+    deployed path, then a repo-relative path. Missing/invalid file -> [] (the
+    detector then simply finds no match; advisory, never fatal)."""
+    global _DC_NET_CACHE
+    if _DC_NET_CACHE is not None:
+        return _DC_NET_CACHE
+    candidates = []
+    env = os.environ.get("DATACENTER_NETWORKS_FILE")
+    if env:
+        candidates.append(Path(env))
+    try:
+        candidates.append(Path(__file__).resolve().parent / "datacenter_networks.json")
+    except NameError:                                  # __file__ undefined (e.g. notebook)
+        pass
+    candidates += [Path("/opt/perf-analytics/scripts/perf_analytics_v6/datacenter_networks.json"),
+                   Path("scripts/perf_analytics_v6/datacenter_networks.json"),
+                   Path("datacenter_networks.json")]
+    nets = []
+    for p in candidates:
+        try:
+            if p and p.exists():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                nets = [str(x).strip().lower() for x in (data.get("networks") or [])
+                        if str(x).strip() and not str(x).startswith("_")]
+                if nets:
+                    break
+        except Exception:
+            continue
+    _DC_NET_CACHE = nets
+    return nets
+
+
+def detect_datacenter_influx(df, influx, label_col="label"):
+    """v6.9.35 (#10b): advisory enrichment for an #10a unbaselined influx. Checks
+    whether the SURGING segments are known hosting/datacenter networks and gathers
+    the corroborating non-human signature (Corporate connection, near-zero RTT,
+    Linux desktop, paid-media) among the anomaly-window rows. It NEVER changes the
+    verdict or any number — it only lets the report present a STRONGER hypothesis
+    ('likely non-human / datacenter traffic') and name the networks to verify or
+    exclude. A datacenter ISP can still be a legitimate corporate/VPN user, so the
+    finding is always framed as a hypothesis, not a fact (user decision A)."""
+    if not influx or df is None or label_col not in getattr(df, "columns", []):
+        return None
+    nets = load_datacenter_networks()
+    top = [str(s) for s in (influx.get("unbaselined_top") or [])]
+    matched = []
+    if influx.get("dim") == "isp" and nets:
+        for name in top:
+            low = name.lower()
+            if any(frag in low for frag in nets):
+                matched.append(name)
+    is_a = df[label_col] == 1
+    na = int(is_a.sum())
+    sig = {}
+    if na:
+        sub = df.loc[is_a]
+
+        def _share(col, pred):
+            if col not in sub:
+                return None
+            return round(float(pred(sub[col]).sum()) / na * 100.0, 1)
+        sig["corporate_conn_pct"] = _share("connectiontype", lambda s: s.astype(str) == "Corporate")
+        sig["near_zero_rtt_pct"] = _share("rtt", lambda s: pd.to_numeric(s, errors="coerce").fillna(1) <= 0)
+        if "os" in sub and "deviceType" in sub:
+            sig["linux_desktop_pct"] = round(float(((sub["os"].astype(str) == "Linux") &
+                                                    (sub["deviceType"].astype(str) == "Desktop")).sum()) / na * 100.0, 1)
+        sig["paidmedia_pct"] = _share("paidmedia", lambda s: s.astype(str).isin(["True", "true", "1"]))
+    return {"is_datacenter": bool(matched), "matched_networks": matched[:4], "signals": sig}
+
+
 def effect_materiality(decomp, abs_floor_ms=50, rel_floor=0.20):
     """An effect counts toward the verdict only if it is both absolutely and
     relatively meaningful, so trivial residuals do not flip the storyline."""
@@ -1466,10 +1544,19 @@ def render_fallback_report(f):
             f"(from {fmt_ms(_ix['q_anomaly'])}). Of the {fmt_ms(_ix['total_delta_ms'])} change, "
             f"{fmt_ms(_ix['mix_effect_ms'])} is this surge of new / low-baseline {_dw} traffic (led by "
             f"{_itop}) and only {fmt_ms(_ix['within_effect_ms'])} is a genuine slowdown at the normal mix.")
-        lines.append(
-            "- A large low-baseline influx from hosting / datacenter networks is often non-human (bots, "
-            "scrapers, synthetic monitoring, or paid-ad clicks); verify the source before treating it as a "
-            "site regression.")
+        _dc = _ix.get("datacenter") or {}
+        if _dc.get("is_datacenter"):
+            _mn = ", ".join(_dc.get("matched_networks") or []) or "the surging networks"
+            lines.append(
+                f"- The surging networks ({_mn}) are known hosting / datacenter providers, which strongly "
+                f"suggests non-human traffic (bots, scrapers, synthetic monitoring, or paid-ad clicks). "
+                f"Verify the source and consider excluding these networks from the metric and alert; a "
+                f"datacenter network can still carry legitimate corporate/VPN users, so confirm before filtering.")
+        else:
+            lines.append(
+                "- A large low-baseline influx from hosting / datacenter networks is often non-human (bots, "
+                "scrapers, synthetic monitoring, or paid-ad clicks); verify the source before treating it as a "
+                "site regression.")
     focus_list = [] if _influx_reclass else (f["segments"].get("focus_list") or [])
     if focus_list:
         for r in focus_list:
@@ -3673,17 +3760,31 @@ def route_actions_by_cause(findings, actions):
         _ix = findings.get("influx") or {}
         _dw = {"isp": "network", "country": "region"}.get(_ix.get("dim"), _ix.get("dim") or "segment")
         _top = ", ".join((_ix.get("unbaselined_top") or [])[:2]) or "new segments"
-        return [{
-            "id": "verify_influx_source",
-            "levers": ["traffic-source / ASN audit", "bot & synthetic-monitor filtering",
-                       "metric & alert exclusion of datacenter networks"],
-            "action": (f"Most of this change is a surge of new, low-baseline {_dw} traffic (led by "
+        # v6.9.35 (#10b): when the surge is on known hosting/datacenter networks, name
+        # them and lead with the non-human hypothesis (user decision A).
+        _dc = _ix.get("datacenter") or {}
+        if _dc.get("is_datacenter"):
+            _mn = ", ".join(_dc.get("matched_networks") or []) or _top
+            _action = (f"Most of this change is a surge of traffic from known hosting / datacenter "
+                       f"networks ({_mn}), which strongly suggests non-human traffic (bots, scrapers, "
+                       f"synthetic monitoring, or paid-ad clicks) rather than a site slowdown. Verify "
+                       f"the source, then exclude these networks from the metric and alert (a datacenter "
+                       f"network can still carry legitimate corporate/VPN users, so confirm before "
+                       f"filtering). Do not treat the composition shift as a front-end or delivery "
+                       f"regression.")
+        else:
+            _action = (f"Most of this change is a surge of new, low-baseline {_dw} traffic (led by "
                        f"{_top}), not a site slowdown. Verify the source first: a large low-baseline "
                        f"influx from hosting / datacenter networks is often non-human (bots, scrapers, "
                        f"synthetic monitoring, or paid-ad clicks). If non-human, exclude those networks "
                        f"from the metric and alerting; if it is a genuine audience event (campaign or "
                        f"launch), re-baseline against it rather than reading the composition shift as a "
-                       f"front-end or delivery regression."),
+                       f"front-end or delivery regression.")
+        return [{
+            "id": "verify_influx_source",
+            "levers": ["traffic-source / ASN audit", "bot & synthetic-monitor filtering",
+                       "metric & alert exclusion of datacenter networks"],
+            "action": _action,
             "scope_tag": "traffic_source"}]
     ca = findings.get("component_attribution") or {}
     cause = ca.get("cause")
@@ -3829,11 +3930,38 @@ def derive_hypotheses(findings):
     if _ix.get("gate") in ("reclassify", "caveat"):
         _dw = {"isp": "network", "country": "region"}.get(_ix.get("dim"), _ix.get("dim") or "segment")
         _top = ", ".join((_ix.get("unbaselined_top") or [])[:2]) or "new segments"
-        hyps.append(
-            f"A surge of new, low-baseline {_dw} traffic (led by {_top}) entered the anomaly "
-            f"window; influxes from hosting / datacenter networks are frequently non-human (bots, "
-            f"scrapers, synthetic monitoring, or paid-ad clicks) rather than a real audience — "
-            f"verify the source before treating the change as a site regression.")
+        # v6.9.35 (#10b): when the surging networks are known hosting/datacenter
+        # providers, state the non-human hypothesis MORE strongly and name them +
+        # the corroborating signature (user decision A: strong hypothesis, not fact;
+        # number-free so it stays self-check clean).
+        _dc = _ix.get("datacenter") or {}
+        if _dc.get("is_datacenter"):
+            _mn = ", ".join(_dc.get("matched_networks") or []) or _top
+            _sg = _dc.get("signals") or {}
+            _bits = []
+            if (_sg.get("near_zero_rtt_pct") or 0) >= 40:
+                _bits.append("near-zero round-trip times")
+            if (_sg.get("corporate_conn_pct") or 0) >= 40:
+                _bits.append("Corporate connection type")
+            if (_sg.get("linux_desktop_pct") or 0) >= 30:
+                _bits.append("Linux desktop sessions")
+            if (_sg.get("paidmedia_pct") or 0) >= 40:
+                _bits.append("paid-media tagging")
+            _sigc = (" The surge is concentrated in " + ", ".join(_bits) +
+                     ", a signature typical of automated clients.") if _bits else ""
+            hyps.append(
+                f"The surging {_dw}s ({_mn}) are known hosting / datacenter providers, which "
+                f"strongly suggests this influx is non-human traffic (bots, scrapers, synthetic "
+                f"monitoring, or paid-ad clicks) rather than real visitors.{_sigc} Verify the "
+                f"source and consider excluding these networks from the metric and alert; note a "
+                f"datacenter network can still carry legitimate corporate or VPN users, so confirm "
+                f"before filtering.")
+        else:
+            hyps.append(
+                f"A surge of new, low-baseline {_dw} traffic (led by {_top}) entered the anomaly "
+                f"window; influxes from hosting / datacenter networks are frequently non-human (bots, "
+                f"scrapers, synthetic monitoring, or paid-ad clicks) rather than a real audience — "
+                f"verify the source before treating the change as a site regression.")
     beh = findings.get("behavior", {})
     if beh.get("new_visitor_influx"):
         where = ""
@@ -4550,6 +4678,10 @@ def run_v6(csv_path, *, sec_dir, processed_dir=None, metadata_path=None,
             influx_gate = "caveat"
     if influx is not None:
         influx["gate"] = influx_gate
+        # v6.9.35 (#10b): advisory — is this influx a known hosting/datacenter network?
+        # Enriches the hypothesis/action only; never changes the verdict or a number.
+        if influx_gate in ("reclassify", "caveat"):
+            influx["datacenter"] = detect_datacenter_influx(df, influx, LABEL_COL)
     if influx_gate == "reclassify":
         verdict_code = "unbaselined_influx"
         _dw = {"isp": "network", "country": "region"}.get(influx["dim"], influx["dim"])
