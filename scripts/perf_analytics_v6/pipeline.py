@@ -4868,7 +4868,14 @@ def run_v6(csv_path, *, sec_dir, processed_dir=None, metadata_path=None,
     focus_segments = [r["segment"] for r in (findings["segments"].get("focus_list") or [])]
     # same descriptive-vocabulary exemptions the self-check uses (segment-label
     # boundaries + resource-probe figures), applied to the model's output too.
-    binding_preapproved = LABEL_LITERAL_NUMBERS | collect_resource_numbers(findings)
+    # v6.9.36 (#10a follow-up): include collect_influx_numbers so this stays a MIRROR
+    # of self_check_supplied_text's supplied_literals (861fa74's invariant). #10a added
+    # the influx figures to the self-check only, so the model's faithful echo of the
+    # supplied influx fact ("4,700 ms ... traffic") was rejected by this very check and
+    # every influx report fell back to the template. Stub sweeps never caught it (no LLM
+    # draft to validate); only a real-LLM run exercises line `check_number_binding(cand ...)`.
+    binding_preapproved = (LABEL_LITERAL_NUMBERS | collect_resource_numbers(findings)
+                           | collect_influx_numbers(findings))
 
     best = {"score": None, "text": None, "num": None}
     report_md, report_source = None, "fallback_template"
