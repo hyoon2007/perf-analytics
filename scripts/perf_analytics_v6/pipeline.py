@@ -438,6 +438,28 @@ def rtt_bucket(v):
     return "rtt<=0" if r <= 0 else "rtt 1-50" if r <= 50 else "rtt 51-150" if r <= 150 else "rtt>150"
 
 
+def isp_dc_bucket(isp_series):
+    """v6.9.37 (#10c): coarse 2-value ISP bucket (datacenter vs other) for the
+    mix/within decomposition basis. `isp` is a free-text network NAME with thousands
+    of distinct values — far too sparse for a DFL cell key — so collapse it to
+    whether the network is a known hosting/datacenter provider (reusing the #10b
+    fragment list). This lets a BASELINED shift toward datacenter traffic read as MIX
+    rather than a genuine page slowdown, closing the gap #10a's unbaselined gate does
+    not cover (origin_flag, the delivery axis, is added alongside in ENV_EXTRA_DIMS).
+    Empty fragment list -> all 'other' (a single-value column contributes nothing to
+    the decomposition; advisory, never fatal)."""
+    frags = load_datacenter_networks()
+    if not frags:
+        return isp_series.map(lambda _v: "other")
+    cache = {}
+    def _b(v):
+        if v not in cache:
+            lv = str(v).lower()
+            cache[v] = "datacenter" if any(f in lv for f in frags) else "other"
+        return cache[v]
+    return isp_series.map(_b)
+
+
 _BREAKDOWN_LABELS = {
     "paidmedia": {"True": "paid-media (ad) entries", "False": "non-paid entries"},
     "connectiontype": {"Cellular": "cellular connections", "Cable/DSL": "cable/DSL connections",
@@ -514,7 +536,13 @@ def robust_decomp(df, base_key, extra_dims, q=0.75, timer_col="timer",
     return dec
 
 
-ENV_EXTRA_DIMS = ["connectiontype", "rtt_bucket"]   # priority order; dropped last-first
+# priority order; dropped last-first (robust_decomp drops the trailing dim first
+# when common support is thin). v6.9.37 (#10c): origin_flag (cache-offload delivery
+# axis) + isp_bucket (datacenter vs other) APPENDED as the lowest-priority extras, so
+# they are controlled only when the richer key still clears min_support; otherwise the
+# chain falls back to EXACTLY the prior [connectiontype, rtt_bucket] key — existing
+# reports unchanged unless the datacenter/offload decomposition is reliable.
+ENV_EXTRA_DIMS = ["connectiontype", "rtt_bucket", "origin_flag", "isp_bucket"]
 
 
 def focus_regression_split(focus_df, timer_col="timer", label_col="label",
@@ -4319,6 +4347,9 @@ def run_v6(csv_path, *, sec_dir, processed_dir=None, metadata_path=None,
     df["referrer_present"] = df["referrer"].notna() if "referrer" in df else False
     df["mem_bucket"] = df["deviceMemory"].map(mem_bucket) if "deviceMemory" in df else "na"
     df["rtt_bucket"] = df["rtt"].map(rtt_bucket) if "rtt" in df else "na"
+    # v6.9.37 (#10c): datacenter-vs-other ISP bucket for the mix/within decomposition
+    # basis (raw isp has ~thousands of values -> too sparse for a DFL cell key).
+    df["isp_bucket"] = isp_dc_bucket(df["isp"]) if "isp" in df else "na"
 
     # ---- representative URL per page group, so the report can cite a concrete
     #      example page instead of only an abstract group name.
