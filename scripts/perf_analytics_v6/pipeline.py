@@ -3176,7 +3176,28 @@ def build_narrative_facts(findings):
     # v6.9.32: monitoring clears on the RESOLVED cause, not verdict_code. A paint
     # metric whose verdict_code is still 'delivery_regression' but whose resolved
     # cause is front-end must NOT tell the reader to watch CDN/origin signals.
-    if _pc.get("is_delivery"):
+    # v6.9.38 (#10a follow-up): when the resolved cause is an unbaselined influx, the
+    # clear-condition is a COMPOSITION one — the alert clears when the surging low-
+    # baseline network/region recedes and the mix returns to normal, NOT when a page or
+    # segment p75 returns to baseline. The old else-branch anchored a segment p75 (e.g.
+    # the Corporate-connection self-regression) or a page share — both the wrong thing to
+    # watch for a composition shift, where the per-segment p75 barely moves at the normal
+    # mix. Number-free (v6.9.11), so it binds trivially. Must precede the delivery/segment
+    # branches (an influx reclassify has is_delivery=False and often a self-regressing seg).
+    _ixm = findings.get("influx") or {}
+    if _pc.get("layer") == "influx" and _ixm.get("gate") == "reclassify":
+        _dwm = {"isp": "network", "country": "region"}.get(_ixm.get("dim"), _ixm.get("dim") or "segment")
+        _topm = ", ".join((_ixm.get("unbaselined_top") or [])[:3]) or "the new segments"
+        _watch = ("the share of these hosting / datacenter networks"
+                  if _ixm.get("dim") == "isp" else f"the share of these surging {_dwm}s")
+        facts["monitoring"] = (
+            f"Because this is a traffic-composition shift, the alert should clear as the surge of "
+            f"new, low-baseline {_dwm} traffic (led by {_topm}) recedes and the {_dwm} mix returns to "
+            f"its normal composition. Watch {_watch} — not the page-level p75, which barely moves at "
+            f"the normal mix. If the influx persists, confirm whether it is non-human (bots, scrapers, "
+            f"synthetic monitoring, or paid-ad clicks) and exclude it from the metric and alert before "
+            f"treating the change as a site regression.")
+    elif _pc.get("is_delivery"):
         _DELIV_LABELS = {
             "origintime": "origin response time",
             "edgetime": "edge (CDN) response time",
@@ -4818,6 +4839,28 @@ def run_v6(csv_path, *, sec_dir, processed_dir=None, metadata_path=None,
     findings["component_attribution"] = component                     # v6.9.17 (Gap 2)
     findings["primary_cause"] = primary_cause                         # v6.9.32 (single cause)
     findings["influx"] = influx                                        # v6.9.34 (#10a): unbaselined-influx decomposition + gate
+    # v6.9.38 (#10a follow-up): supersede the headline robust decomposition when the
+    # influx gate RECLASSIFIED. An unbaselined datacenter/bot influx has NO normal-window
+    # counterpart, so robust_decomp drops the isp axis under the common-support rule and
+    # mis-books the influx as a 'within' (genuine-slowdown) effect — on the 2026-12-15 LCP
+    # it read within=4,252 ms while the influx reweight (findings["influx"]) correctly read
+    # mix=4,700 / within=67. The narrative (build_section_facts replaces the fact) and the
+    # hypotheses (derive_hypotheses skips on _influx_reclass) already suppress that figure,
+    # so NOTHING is mis-reported today — but the raw within still lived in
+    # findings["decomposition"] AND in the json.dumps(findings) LLM prompt, a trap for any
+    # future/downstream consumer (or the model) that reads it directly. Realign mix/within
+    # to the influx reading (both share the same total_delta — the overall p75
+    # normal->anomaly change — so mix+within still sums to the whole) and stamp it
+    # superseded. Only on reclassify (primary_cause==influx); a caveat keeps robust intact.
+    if primary_cause.get("layer") == "influx" and influx and isinstance(findings.get("decomposition"), dict):
+        _dec = findings["decomposition"]
+        _dec["superseded_by_influx"] = True
+        _dec["superseded_reason"] = ("unbaselined influx has no normal-window counterpart; "
+                                     "robust_decomp cannot reweight it, so its mix/within split "
+                                     "is unreliable — mix/within below are realigned to the "
+                                     "isp-level influx reweight; read findings['influx']")
+        _dec["mix_effect_ms"] = influx.get("mix_effect_ms")
+        _dec["within_effect_ms"] = influx.get("within_effect_ms")
     # v6.9.17 (Gap 2): materially GROWING regions (reuse new_segment_probe's vetted
     # growth detection — notable_shift / surge — not a 1pp nudge) gate the offload
     # action and name it. Empty here means no region grew -> no offload misfire.
