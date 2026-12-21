@@ -4438,6 +4438,14 @@ def run_v6(csv_path, *, sec_dir, processed_dir=None, metadata_path=None,
     _decomp_base = [PRIMARY_DIM] + [c for c in ("mem_bucket", "paidmedia") if c in df]
     p75_decomp = robust_decomp(df, _decomp_base, ENV_EXTRA_DIMS, q=0.75,
                                timer_col=TIMER_COL, label_col=LABEL_COL)
+    # v6.9.39 (#10a follow-up): record which environment axes the common-support rule
+    # DROPPED from the headline split, as machine-readable metadata only (no report-text
+    # change — nothing renders this key). _key_used already lists the axes kept; naming the
+    # dropped extras lets an analyst see why e.g. the network (isp) axis is absent from the
+    # decomposition without recomputing it. On an unbaselined influx the dropped isp axis is
+    # the whole story — that composition effect is quantified in findings["influx"] instead.
+    _used = p75_decomp.get("_key_used") or []
+    p75_decomp["dropped_extras"] = [d for d in ENV_EXTRA_DIMS if d not in _used]
     materiality = effect_materiality(p75_decomp, abs_floor_ms=EFFECT_FLOOR_MS)
     print(f"[p75 decomposition] Δ{p75_decomp['total_delta_ms']}ms = "
           f"mix {p75_decomp['mix_effect_ms']:+} + within {p75_decomp['within_effect_ms']:+} "
